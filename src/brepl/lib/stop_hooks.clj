@@ -213,6 +213,7 @@
 (def ^:dynamic *nrepl-eval-fn* nil)
 (def ^:dynamic *resolve-port-fn* nil)
 (def ^:dynamic *resolve-host-fn* nil)
+(def ^:dynamic *resolve-socket-fn* nil)
 
 (defn connection-error?
   "Check if error indicates nREPL server is not running."
@@ -228,11 +229,12 @@
   (let [{:keys [code timeout required?]} (apply-defaults hook)
         ;; Code can be string or s-expression - convert to string for nREPL
         code-str (if (string? code) code (pr-str code))
-        port (when *resolve-port-fn* (*resolve-port-fn* nil nil))
-        host (when *resolve-host-fn* (*resolve-host-fn* nil))]
+        socket (when *resolve-socket-fn* (*resolve-socket-fn*))
+        port (when (and (not socket) *resolve-port-fn*) (*resolve-port-fn* nil nil))
+        host (when (and (not socket) *resolve-host-fn*) (*resolve-host-fn* nil))]
     (cond
       ;; No port available
-      (nil? port)
+      (not (or socket port))
       (if required?
         {:success? false
          :output ""
@@ -247,7 +249,9 @@
       *nrepl-eval-fn*
       (try
         (let [timeout-ms (* timeout 1000)
-              result-future (future (*nrepl-eval-fn* host port code-str {:hook true}))
+              result-future (future (*nrepl-eval-fn* host port code-str
+                                                     (cond-> {:hook true}
+                                                       socket (assoc :socket socket))))
               result (deref result-future timeout-ms ::timeout)]
           (if (= result ::timeout)
             {:success? false
@@ -264,7 +268,7 @@
                                   (str/join "\n" parts)
                                   "Evaluation error")))]
               ;; Check for connection errors (stale .nrepl-port file)
-              (if (connection-error? error-msg)
+              (if (or (:connection-error? result) (connection-error? error-msg))
                 {:success? false
                  :output ""
                  :error "Inform the user that the hook won't work because nREPL server is not running. Offer to start it or ask the user to do it."

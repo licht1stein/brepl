@@ -14,7 +14,8 @@
              [brepl.lib.stop-hooks :as stop-hooks]
              [brepl.lib.file-tracker :as file-tracker]
              [brepl.lib.discovery :as discovery])
-  (:import [java.net Socket]
+  (:import [java.net Socket UnixDomainSocketAddress StandardProtocolFamily]
+           [java.nio.channels SocketChannel Channels]
            [java.io PushbackInputStream]))
 
 (def version "2.8.0")
@@ -29,10 +30,12 @@
        :alias :message}
    :h {:desc "nREPL host"
        :ref "<host>"
-       :default "localhost"
        :default-desc "localhost or BREPL_HOST"}
     :p {:desc "nREPL port (auto-detects from .nrepl-port, BREPL_PORT, or process scan)"
         :ref "<port>"}
+   :socket {:desc "Unix-domain nREPL socket path (or BREPL_SOCKET); conflicts with -h/-p"
+            :ref "<path>"
+            :coerce :string}
    :verbose {:desc "Show raw nREPL messages instead of parsed output"
              :coerce :boolean}
    :version {:desc "Show brepl version"
@@ -59,7 +62,7 @@
   (println "    brepl balance <file> [--dry-run]   Fix unbalanced brackets/parens in Clojure files")
   (println)
   (println "OPTIONS:")
-  (println (cli/format-opts {:spec cli-spec :order [:e :f :m :h :p :verbose :version :help]}))
+  (println (cli/format-opts {:spec cli-spec :order [:e :f :m :h :p :socket :verbose :version :help]}))
   (println)
    (println "PORT RESOLUTION:")
    (println "    Port is resolved in the following order:")
@@ -71,7 +74,13 @@
    (println "    4. Process scanning: finds running Java/Clojure/Babashka nREPL servers matching current directory")
    (println "    5. Error if none found")
   (println)
+  (println "UNIX SOCKETS:")
+  (println "    --socket PATH or BREPL_SOCKET selects a local bencoded nREPL socket.")
+  (println "    --socket conflicts with -h/-p; explicit TCP options override BREPL_SOCKET.")
+  (println "    Socket selection skips all TCP resolution. Relative paths use the current directory.")
+  (println)
   (println "EXAMPLES:")
+  (println "    brepl --socket /tmp/nrepl.sock '(+ 1 2)'")
   (println "    brepl '(+ 1 2 3)'              # Positional argument (implicit -e)")
   (println "    brepl -e '(+ 1 2 3)'           # Explicit -e flag")
   (println "    brepl <<'EOF'                  # Stdin heredoc (implicit -e)")
@@ -140,6 +149,53 @@
          (Integer/parseInt env-port))
        (discovery/discover-nrepl-port))))
 
+(defn resolve-endpoint
+  "Select an explicit socket/TCP endpoint, then BREPL_SOCKET, then TCP defaults.
+  Socket selection never resolves a host or discovers a TCP port."
+  [opts file-path]
+  (when (and (:socket opts) (or (:h opts) (:p opts)))
+    (throw (ex-info "Cannot combine --socket with -h or -p" {})))
+  (let [socket-path (or (:socket opts)
+                        (when-not (or (:h opts) (:p opts))
+                          (get-env-var "BREPL_SOCKET")))]
+    (if socket-path
+      (do
+        (when (str/blank? socket-path)
+          (throw (ex-info "nREPL socket path must not be empty" {})))
+        {:socket (str (fs/absolutize socket-path))})
+      {:host (resolve-host (:h opts))
+       :port (resolve-port (:p opts) file-path)})))
+
+(defn open-connection
+  "Open a transport and its bencode streams. Caller must close :connection."
+  [host port opts]
+  (if-let [path (:socket opts)]
+    (let [channel (try
+                    (SocketChannel/open StandardProtocolFamily/UNIX)
+                    (catch UnsupportedOperationException e
+                      (throw (ex-info "Unix-domain sockets are unsupported on this runtime/platform" {} e))))]
+      (try
+        (.connect channel (UnixDomainSocketAddress/of path))
+        {:connection channel
+         :out (Channels/newOutputStream channel)
+         :in (PushbackInputStream. (Channels/newInputStream channel))}
+        (catch Exception e
+          (.close channel)
+          (throw e))))
+    (let [socket (Socket. host port)]
+      (try
+        {:connection socket
+         :out (.getOutputStream socket)
+         :in (PushbackInputStream. (.getInputStream socket))}
+        (catch Exception e
+          (.close socket)
+          (throw e))))))
+
+(defn endpoint-description [host port opts]
+  (if-let [path (:socket opts)]
+    (str "Unix socket " path)
+    (str host ":" port)))
+
 (defn stdin-available?
   "Check if stdin has data available without blocking"
   []
@@ -186,35 +242,25 @@
   (walk/postwalk ->str x))
 
 (defn send-eval-message [host port code opts]
-  (let [socket (Socket. host port)
-        out (.getOutputStream socket)
-        in (PushbackInputStream. (.getInputStream socket))
-        msg-id (str (System/currentTimeMillis))
-        msg {"op" "eval"
-             "code" (str code)
-             "id" msg-id}]
+  (let [{:keys [connection out in]} (open-connection host port opts)]
+    (with-open [_connection connection]
+      (let [msg {"op" "eval"
+                 "code" (str code)
+                 "id" (str (System/currentTimeMillis))}]
+        (when (:verbose opts)
+          (pp/pprint msg))
+        (bencode/write-bencode out msg)
+        (.flush out)
 
-    ;; Print client message in verbose mode
-    (when (:verbose opts)
-      (pp/pprint msg))
-
-    (bencode/write-bencode out msg)
-    (.flush out)
-
-    ;; Collect all response messages until we get "done" status
-    (loop [responses []]
-      (let [response (bencode/read-bencode in)
-            _ (when (:verbose opts) (pp/pprint (->str-deep response)))
-            status-set (some->> (get response "status") (map ->str) set)]
-        (if (contains? status-set "done")
-          (do
-            (.close socket)
-            (if (:verbose opts)
-              responses ; Return empty since we already printed
-              (conj responses response)))
-          (recur (if (:verbose opts)
-                   responses ; Don't accumulate in verbose mode
-                   (conj responses response))))))))
+        ;; Collect all response messages until we get "done" status.
+        (loop [responses []]
+          (let [response (bencode/read-bencode in)
+                _ (when (:verbose opts) (pp/pprint (->str-deep response)))
+                status-set (some->> (get response "status") (map ->str) set)
+                responses (if (:verbose opts) responses (conj responses response))]
+            (if (contains? status-set "done")
+              responses
+              (recur responses))))))))
 
 (defn process-eval-responses [responses]
   (reduce (fn [acc resp]
@@ -298,10 +344,12 @@
 
     (catch Exception e
       (if (:hook opts)
-        {:processed {:ex (str "Connection error: " (.getMessage e))}
+        {:processed {:ex (str "Connection error at " (endpoint-description host port opts)
+                              ": " (.getMessage e))}
+         :connection-error? true
          :has-error? true}
         (do
-          (println "Error connecting to nREPL server at" (str host ":" port))
+          (println "Error connecting to nREPL server at" (endpoint-description host port opts))
           (println (.getMessage e))
           (System/exit 1))))))
 
@@ -311,51 +359,36 @@
 
 (defn send-raw-message [host port message-str opts]
   (try
-    (let [socket (Socket. host port)
-          out (.getOutputStream socket)
-          in (PushbackInputStream. (.getInputStream socket))
-          ;; Parse the EDN message and add an ID if not present
-          msg (read-string message-str)
-          msg-with-id (if (get msg "id")
-                        msg
-                        (assoc msg "id" (str (System/currentTimeMillis))))]
+    (let [{:keys [connection out in]} (open-connection host port opts)]
+      (with-open [_connection connection]
+        (let [msg (read-string message-str)
+              msg-with-id (if (get msg "id")
+                            msg
+                            (assoc msg "id" (str (System/currentTimeMillis))))]
+          (when (:verbose opts)
+            (pp/pprint msg-with-id))
+          (bencode/write-bencode out msg-with-id)
+          (.flush out)
 
-      ;; Print client message in verbose mode
-      (when (:verbose opts)
-        (pp/pprint msg-with-id))
+          ;; Preserve the existing response limit for operations without "done".
+          (loop [responses []
+                 timeout-count 0]
+            (let [response (bencode/read-bencode in)
+                  _ (when (:verbose opts) (pp/pprint (->str-deep response)))
+                  status-set (some->> (get response "status") (map ->str) set)]
+              (cond
+                (contains? status-set "done")
+                (if (:verbose opts) responses (conj responses response))
 
-      (bencode/write-bencode out msg-with-id)
-      (.flush out)
+                (> timeout-count 10)
+                responses
 
-      ;; Collect all response messages until we get "done" status or no status
-      (loop [responses []
-             timeout-count 0]
-        (let [response (bencode/read-bencode in)
-              _ (when (:verbose opts) (pp/pprint (->str-deep response)))
-              status-set (some->> (get response "status") (map ->str) set)]
-          (cond
-            (contains? status-set "done")
-            (do
-              (.close socket)
-              (if (:verbose opts)
-                responses ; Return empty since we already printed
-                (conj responses response)))
-
-            ;; For operations that don't return "done", stop after reasonable response count
-            (> timeout-count 10)
-            (do
-              (.close socket)
-              responses)
-
-            ;; Otherwise keep reading
-            :else
-            (recur (if (:verbose opts)
-                     responses ; Don't accumulate in verbose mode
-                     (conj responses response))
-                   (inc timeout-count))))))
+                :else
+                (recur (if (:verbose opts) responses (conj responses response))
+                       (inc timeout-count))))))))
 
     (catch Exception e
-      (println "Error sending message to nREPL server at" (str host ":" port))
+      (println "Error sending message to nREPL server at" (endpoint-description host port opts))
       (println (.getMessage e))
       (System/exit 1))))
 
@@ -372,22 +405,24 @@
         has-stdin? (and (not (:f parsed))
                         (not (:m parsed))
                         (not (:e parsed))
-                        (stdin-available?))
-        host (resolve-host (:h parsed))
-        port (resolve-port (:p parsed) (:f parsed))]
+                        (stdin-available?))]
 
     (validate-args parsed has-stdin?)
 
     ;; After validation passes, try reading stdin if we have no input
-    (let [should-try-stdin? (and (not (:f parsed))
+    (let [{:keys [host port socket] :as endpoint}
+          (try
+            (resolve-endpoint parsed (:f parsed))
+            (catch Exception e
+              (println "Error:" (.getMessage e))
+              (System/exit 1)))
+          should-try-stdin? (and (not (:f parsed))
                                  (not (:m parsed))
                                  (not (:e parsed)))
           stdin-input (when should-try-stdin? (read-stdin))
-          opts (if stdin-input
-                 (assoc parsed :e stdin-input)
-                 parsed)]
+          opts (merge (if stdin-input (assoc parsed :e stdin-input) parsed) endpoint)]
 
-       (when-not port
+       (when-not (or socket port)
          (println "Error: No nREPL port found. Tried: -p flag, .nrepl-port file, BREPL_PORT env var, and process scanning.")
          (System/exit 1))
 
@@ -694,14 +729,13 @@
         (allow-hook "PostToolUse"))
 
       ;; Balance and reload each changed file
-      (let [port (resolve-port nil nil)
-            host (resolve-host nil)
+      (let [{:keys [host port socket] :as endpoint} (resolve-endpoint {} nil)
             results (for [file-path changed-files
                           :when (and (validator/clojure-file? file-path)
                                      (.exists (io/file file-path)))]
                       (let [balance-report (balance-file! file-path)
-                            eval-result (when port
-                                          (eval-file host port file-path {:hook true}))
+                            eval-result (when (or socket port)
+                                          (eval-file host port file-path (assoc endpoint :hook true)))
                             eval-error (when (:has-error? eval-result)
                                          (get-in eval-result [:processed :ex] "Unknown error"))]
                         {:file file-path
@@ -764,6 +798,7 @@
   (alter-var-root #'stop-hooks/*nrepl-eval-fn* (constantly eval-expression))
   (alter-var-root #'stop-hooks/*resolve-port-fn* (constantly resolve-port))
   (alter-var-root #'stop-hooks/*resolve-host-fn* (constantly resolve-host))
+  (alter-var-root #'stop-hooks/*resolve-socket-fn* (constantly #(get-env-var "BREPL_SOCKET")))
 
   ;; Parse stdin JSON to get session_id
   (let [input (try
@@ -1096,8 +1131,11 @@
     (let [balance-report (balance-file! file-path)]
 
       ;; Evaluate file via nREPL if available
-      (if-let [port (when (empty? args) (resolve-port nil file-path))]
-        (let [result (eval-file (resolve-host nil) port file-path {:hook true})
+      (if-let [endpoint (when (empty? args)
+                          (let [endpoint (resolve-endpoint {} file-path)]
+                            (when (or (:socket endpoint) (:port endpoint)) endpoint)))]
+        (let [result (eval-file (:host endpoint) (:port endpoint) file-path
+                                (assoc endpoint :hook true))
               eval-msg (when (:has-error? result)
                          (str "Evaluation error: "
                               (:stopReason (format-hook-response (:processed result) true))))

@@ -188,6 +188,7 @@ ln -s $(pwd)/brepl ~/.local/bin/brepl
   -f, --f          <file>     File to load and execute
   -m, --m, --message <message> Raw nREPL message (EDN format)
   -h, --h          <host>     nREPL host (default: localhost or BREPL_HOST)
+  --socket        <path>     Unix-domain nREPL socket (or BREPL_SOCKET; conflicts with -h/-p)
   -p, --p          <port>     nREPL port (required - auto-detects from .nrepl-port or BREPL_PORT)
       --verbose              Show raw nREPL messages instead of parsed output
       --version              Show brepl version
@@ -294,6 +295,31 @@ EOF
 ```
 
 **Note**: Always use `<<'EOF'` (with single quotes) to prevent shell variable expansion. The brepl skill (installed via `brepl hooks install`) teaches Claude Code to use this pattern automatically.
+
+### Unix-Domain Sockets
+
+Connect to a local **bencoded nREPL server** listening on a Unix-domain socket:
+
+```bash
+brepl --socket /tmp/nrepl.sock '(+ 1 2)'
+brepl --socket /tmp/nrepl.sock -f src/core.clj
+brepl --socket /tmp/nrepl.sock -m '{"op" "describe"}'
+
+# Also used by Claude Code, ECA, and stop-hook evaluation:
+export BREPL_SOCKET=/tmp/nrepl.sock
+brepl '(+ 1 2)'
+```
+
+- `--socket` cannot be combined with explicit `-h` or `-p` options.
+- Explicit TCP options override `BREPL_SOCKET`; otherwise the environment socket
+  takes precedence over all TCP configuration, including `.nrepl-port` and discovery.
+- Relative socket paths are resolved against the current working directory.
+- Socket selection never scans for TCP servers or falls back to TCP on failure.
+- Requires a Babashka runtime/platform supporting Unix-domain socket channels
+  (typically Linux or macOS). Unsupported platforms can continue using TCP.
+- A plain-text Clojure socket REPL is **not** an nREPL server and cannot be used.
+  The socket must already be listening and accessible to the current user.
+- ECA balance-only mode still performs no endpoint resolution or evaluation.
 
 ### Port Configuration
 
